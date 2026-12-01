@@ -144,19 +144,19 @@ Simulation behavior settings:
 ### TieredMakerTaker
 Maker/taker fee structure common in exchanges:
 ```python
-fee_params={"maker_bps": "2", "taker_bps": "5"}
+fee_params = {"maker_bps": "2", "taker_bps": "5"}
 ```
 
 ### ZeroCommission
 No commission (e.g., Robinhood-style):
 ```python
-fee_model="ZeroCommission"
+fee_model = "ZeroCommission"
 ```
 
 ### PerShare
 Per-share pricing with minimum:
 ```python
-fee_params={"per_share": "0.005", "minimum": "1.00"}
+fee_params = {"per_share": "0.005", "minimum": "1.00"}
 ```
 
 ## Slippage Models
@@ -164,19 +164,19 @@ fee_params={"per_share": "0.005", "minimum": "1.00"}
 ### VolumeWeighted
 Slippage increases with order size relative to volume:
 ```python
-slippage_params={"base_bps": "1", "volume_impact": "0.1"}
+slippage_params = {"base_bps": "1", "volume_impact": "0.1"}
 ```
 
 ### PFOF (Payment for Order Flow)
 Fixed adverse price impact:
 ```python
-slippage_params={"adverse_bps": "0.5"}
+slippage_params = {"adverse_bps": "0.5"}
 ```
 
 ### SpreadBased
 Uses bid-ask spread from bar data:
 ```python
-slippage_params={"spread_pct": "0.1"}
+slippage_params = {"spread_pct": "0.1"}
 ```
 
 ## Constraint Checks
