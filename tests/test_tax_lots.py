@@ -102,7 +102,9 @@ def test_future_cross_account_purchase_disallows_loss_and_carries_basis() -> Non
     assert realization.disallowed_loss == Decimal("100")
     assert report.open_lots[0].account == "retirement"
     assert report.open_lots[0].basis_per_share == Decimal("101")
-    assert report.open_lots[0].holding_period_start.isoformat() == "2024-01-01"
+    # The sold shares were held 9 days (Jan 1 to Jan 10); the Jan 20 replacement
+    # tacks those days on, so its holding period starts Jan 11, not Jan 1.
+    assert report.open_lots[0].holding_period_start.isoformat() == "2024-01-11"
 
 
 def test_partial_replacement_only_disallows_matched_quantity() -> None:
@@ -219,3 +221,35 @@ def test_rejects_short_sale_duplicate_fill_and_unknown_account() -> None:
                 day=2,
             )
         )
+
+
+def _dated(sequence: int, *, side: str, price: str, on: datetime) -> AccountFill:
+    return AccountFill(
+        account="taxable",
+        fill=Fill(
+            fill_id=UUID(int=sequence),
+            client_order_id=UUID(int=10_000 + sequence),
+            symbol="SPY",
+            side=OrderSide(side),
+            quantity=Decimal("1"),
+            price=Decimal(price),
+            commission=Decimal("0"),
+            timestamp=on,
+        ),
+    )
+
+
+def test_wash_replacement_tacks_only_days_actually_held() -> None:
+    """IRS Pub. 550: the replacement's holding period includes the sold shares'
+    holding period, not the gap between sale and repurchase."""
+    ledger = TaxLotLedger(wash_sale_accounts={"taxable"})
+    ledger.apply(_dated(1, side="buy", price="100", on=datetime(2023, 1, 2, 21, tzinfo=UTC)))
+    ledger.apply(_dated(2, side="sell", price="90", on=datetime(2023, 6, 1, 21, tzinfo=UTC)))
+    ledger.apply(_dated(3, side="buy", price="91", on=datetime(2023, 6, 20, 21, tzinfo=UTC)))
+    ledger.apply(_dated(4, side="sell", price="120", on=datetime(2024, 1, 10, 21, tzinfo=UTC)))
+
+    final = ledger.finalize().realizations[-1]
+    # Held 150 days, then 204 days: 354 days in total, so the gain is short-term.
+    # Counting from the first purchase (373 days) would wrongly make it long-term.
+    assert final.character == "short_term"
+    assert final.cost_basis == Decimal("101")

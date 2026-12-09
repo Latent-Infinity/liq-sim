@@ -16,6 +16,7 @@ dependencies = [
     "pydantic>=2.10",
     "msgspec>=0.18",
     "polars>=0.20",
+    "polars>=2; python_version >= '3.15'",
     "typer>=0.12",
     "rich>=13.0",
 ]

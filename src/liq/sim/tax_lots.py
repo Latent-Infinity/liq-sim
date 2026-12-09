@@ -144,14 +144,21 @@ class TaxLotLedger:
         if not wash_sale_accounts or any(not account.strip() for account in wash_sale_accounts):
             raise ValueError("wash_sale_accounts must name the complete non-empty domain")
         self._accounts = frozenset(wash_sale_accounts)
-        self._lots: list[_OpenLot] = []
+        # Indexed by symbol: matching is same-symbol only, so per-symbol lists keep
+        # each fill proportional to that symbol's history, not the whole book's.
+        self._lots: dict[str, list[_OpenLot]] = {}
         self._realizations: list[_Realization] = []
+        self._pending: dict[str, list[_Realization]] = {}
         self._fill_ids: set[str] = set()
         self._last_timestamp = None
         self._segment = 0
 
-    def apply(self, account_fill: AccountFill) -> None:
-        """Apply one chronological fill and update lots and pending wash losses."""
+    def apply(self, account_fill: AccountFill) -> tuple[TaxRealization, ...]:
+        """Apply one chronological fill; return the sale's new realizations (none for buys).
+
+        Returned records are snapshots: a later purchase inside the wash window can
+        still disallow part of their loss, which only ``finalize`` reflects.
+        """
         account, fill = account_fill.account, account_fill.fill
         if account not in self._accounts:
             raise ValueError(f"account {account!r} is outside the configured wash-sale domain")
@@ -165,16 +172,16 @@ class TaxLotLedger:
 
         if fill.side == OrderSide.BUY:
             self._apply_buy(account, fill)
-        else:
-            self._apply_sell(account, fill)
+            return ()
+        return tuple(realization.public() for realization in self._apply_sell(account, fill))
 
     def open_quantity(self, symbol: str, *, account: str | None = None) -> Decimal:
         """Return current long quantity for one symbol, optionally one account."""
         return sum(
             (
                 lot.quantity
-                for lot in self._lots
-                if lot.symbol == symbol and (account is None or lot.account == account)
+                for lot in self._lots.get(symbol, ())
+                if account is None or lot.account == account
             ),
             Decimal("0"),
         )
@@ -185,7 +192,7 @@ class TaxLotLedger:
         lots = tuple(
             lot.public()
             for lot in sorted(
-                self._lots,
+                (lot for lots in self._lots.values() for lot in lots),
                 key=lambda item: (item.symbol, item.account, item.open_date, item.lot_id),
             )
         )
@@ -204,16 +211,19 @@ class TaxLotLedger:
             basis_per_share=basis,
             wash_capacity=fill.quantity,
         )
-        self._lots.append(lot)
+        self._lots.setdefault(fill.symbol, []).append(lot)
 
+        # Fills are chronological, so a loss whose window has passed or that is
+        # fully matched can never match again.
+        live = [
+            realization
+            for realization in self._pending.get(fill.symbol, ())
+            if realization.unmatched_loss_quantity > 0
+            and opened <= realization.sale_date + _WASH_WINDOW
+        ]
+        self._pending[fill.symbol] = live
         pending = sorted(
-            (
-                realization
-                for realization in self._realizations
-                if realization.symbol == fill.symbol
-                and realization.unmatched_loss_quantity > 0
-                and realization.sale_date <= opened <= realization.sale_date + _WASH_WINDOW
-            ),
+            (realization for realization in live if realization.sale_date <= opened),
             key=lambda item: (item.sale_date, item.sale_id, item.lot_id),
         )
         for realization in pending:
@@ -221,7 +231,7 @@ class TaxLotLedger:
                 break
             self._match_replacement(realization, lot)
 
-    def _apply_sell(self, account: str, fill: Fill) -> None:
+    def _apply_sell(self, account: str, fill: Fill) -> list[_Realization]:
         available = self.open_quantity(fill.symbol, account=account)
         if fill.quantity > available:
             raise ValueError(
@@ -234,8 +244,8 @@ class TaxLotLedger:
         candidates = sorted(
             (
                 lot
-                for lot in self._lots
-                if lot.symbol == fill.symbol and lot.account == account and lot.quantity > 0
+                for lot in self._lots.get(fill.symbol, ())
+                if lot.account == account and lot.quantity > 0
             ),
             key=lambda lot: self._selection_key(lot, net_price, sale_date),
         )
@@ -250,7 +260,7 @@ class TaxLotLedger:
             lot.quantity -= quantity
             lot.wash_capacity = min(lot.wash_capacity, lot.quantity)
             remaining -= quantity
-        self._lots = [lot for lot in self._lots if lot.quantity > 0]
+        self._lots[fill.symbol] = [lot for lot in self._lots[fill.symbol] if lot.quantity > 0]
 
         # A pre-sale purchase counts only when its shares remain open after this
         # sale. Matching after lot removal prevents the disposed shares from
@@ -261,9 +271,8 @@ class TaxLotLedger:
             replacements = sorted(
                 (
                     lot
-                    for lot in self._lots
-                    if lot.symbol == realization.symbol
-                    and sale_date - _WASH_WINDOW <= lot.open_date <= sale_date
+                    for lot in self._lots[fill.symbol]
+                    if sale_date - _WASH_WINDOW <= lot.open_date <= sale_date
                     and lot.wash_capacity > 0
                 ),
                 key=lambda lot: (lot.open_date, lot.lot_id),
@@ -272,6 +281,12 @@ class TaxLotLedger:
                 if realization.unmatched_loss_quantity <= 0:
                     break
                 self._match_replacement(realization, replacement)
+        self._pending.setdefault(fill.symbol, []).extend(
+            realization
+            for realization in new_realizations
+            if realization.unmatched_loss_quantity > 0
+        )
+        return new_realizations
 
     @staticmethod
     def _selection_key(lot: _OpenLot, sale_price: Decimal, sale_date: date) -> tuple:
@@ -323,13 +338,13 @@ class TaxLotLedger:
         loss = realization.loss_per_share * quantity
         realization.unmatched_loss_quantity -= quantity
         realization.disallowed_loss += loss
+        # The replacement's holding period includes the days the sold shares were
+        # held (IRS Pub. 550), not the gap between sale and repurchase.
+        tacked_start = lot.open_date - (realization.sale_date - realization.source_holding_start)
 
         if quantity == lot.quantity:
             lot.basis_per_share += realization.loss_per_share
-            lot.holding_period_start = min(
-                lot.holding_period_start,
-                realization.source_holding_start,
-            )
+            lot.holding_period_start = tacked_start
             lot.wash_capacity = Decimal("0")
             return
 
@@ -337,16 +352,13 @@ class TaxLotLedger:
         lot.quantity -= quantity
         lot.wash_capacity -= quantity
         self._segment += 1
-        self._lots.append(
+        self._lots[lot.symbol].append(
             _OpenLot(
                 lot_id=f"{lot.lot_id}:wash{self._segment}",
                 symbol=lot.symbol,
                 account=lot.account,
                 open_date=lot.open_date,
-                holding_period_start=min(
-                    lot.holding_period_start,
-                    realization.source_holding_start,
-                ),
+                holding_period_start=tacked_start,
                 quantity=quantity,
                 basis_per_share=lot.basis_per_share + realization.loss_per_share,
                 wash_capacity=Decimal("0"),
